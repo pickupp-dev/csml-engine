@@ -293,3 +293,36 @@ pub fn get_validation(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jwt_encode_and_decode_hs256() {
+        let interval = Interval::default();
+        let headers = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+        let claims = serde_json::json!({ "sub": "user-1", "exp": 2000000000u64 });
+        let secret = b"test-secret";
+
+        let token = jsonwebtoken::encode(
+            &headers,
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(secret),
+        )
+        .unwrap();
+
+        let decoded = jsonwebtoken::decode::<serde_json::Value>(
+            &token,
+            &jsonwebtoken::DecodingKey::from_secret(secret),
+            &jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256),
+        )
+        .unwrap();
+
+        let lit = token_data_to_literal(decoded, "flow", interval).unwrap();
+        assert_eq!(
+            lit.primitive.to_json()["payload"]["sub"],
+            serde_json::json!("user-1")
+        );
+    }
+}

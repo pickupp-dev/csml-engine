@@ -391,7 +391,7 @@ pub fn search_for_modules(bot: &mut CsmlBot) -> Result<(), String> {
                             let authorization =
                                 format!("Basic {}", base64::encode(auth.as_bytes()));
 
-                            request.set("Authorization", &authorization)
+                            request.header("Authorization", &authorization)
                         }
                         _ => request,
                     }
@@ -404,7 +404,7 @@ pub fn search_for_modules(bot: &mut CsmlBot) -> Result<(), String> {
                             let authorization =
                                 format!("Basic {}", base64::encode(auth.as_bytes()));
 
-                            request.set("Authorization", &authorization)
+                            request.header("Authorization", &authorization)
                         }
                         _ => request,
                     }
@@ -419,7 +419,7 @@ pub fn search_for_modules(bot: &mut CsmlBot) -> Result<(), String> {
 
             match request.call() {
                 Ok(response) => {
-                    let flow_content = match response.into_string() {
+                    let flow_content = match response.into_body().read_to_string() {
                         Ok(flow) => flow,
                         Err(_) => return Err(format!("invalid module {}", module.name)),
                     };

@@ -6,33 +6,12 @@ use crate::error_format::*;
 use std::collections::HashMap;
 use std::env;
 
-use std::sync::Arc;
-use ureq::{Request, Response};
-
-use rustls::{
-    client::{ServerCertVerified, ServerCertVerifier, ServerName},
-    Certificate,
+use ureq::{
+    http::Response,
+    tls::TlsConfig,
+    typestate::{WithBody, WithoutBody},
+    Agent, Body, RequestBuilder,
 };
-
-////////////////////////////////////////////////////////////////////////////////
-/// DATA TYPES
-////////////////////////////////////////////////////////////////////////////////
-
-pub(crate) struct NoVerifier;
-
-impl ServerCertVerifier for NoVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &Certificate,
-        _intermediates: &[Certificate],
-        _server_name: &ServerName,
-        _scts: &mut dyn Iterator<Item = &[u8]>,
-        _ocsp_response: &[u8],
-        _now: std::time::SystemTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-}
 
 ////////////////////////////////////////////////////////////////////////////////
 /// PRIVATE FUNCTIONS
@@ -72,22 +51,26 @@ fn set_http_error_info(
     error
 }
 
-fn get_request_info(response: &Response, interval: Interval) -> HashMap<String, Literal> {
+fn get_request_info(response: &Response<Body>, interval: Interval) -> HashMap<String, Literal> {
     let mut response_info = HashMap::new();
 
-    let status = PrimitiveInt::get_literal(response.status() as i64, interval);
+    let status = PrimitiveInt::get_literal(response.status().as_u16() as i64, interval);
     response_info.insert("status".to_owned(), status);
 
-    let headers = response
-        .headers_names()
-        .iter()
-        .fold(HashMap::new(), |mut acc, name| {
-            if let Some(header) = response.header(name) {
-                let value = PrimitiveString::get_literal(header, interval);
-                acc.insert(name.to_owned(), value);
-            }
-            acc
-        });
+    let headers =
+        response
+            .headers()
+            .iter()
+            .fold(HashMap::new(), |mut acc, (name, header)| {
+                let key = name.as_str();
+                if !acc.contains_key(key) {
+                    if let Ok(header_str) = header.to_str() {
+                        let value = PrimitiveString::get_literal(header_str, interval);
+                        acc.insert(key.to_owned(), value);
+                    }
+                }
+                acc
+            });
 
     response_info.insert(
         "headers".to_owned(),
@@ -156,21 +139,47 @@ pub fn get_url(
     Ok(url.to_owned())
 }
 
-fn get_no_certificate_verifier_agent() -> ureq::Agent {
-    let root_store = rustls::RootCertStore::empty();
+#[derive(Debug)]
+enum HttpRequest {
+    WithoutBody(RequestBuilder<WithoutBody>),
+    WithBody(RequestBuilder<WithBody>),
+}
 
-    let mut tls_config = rustls::ClientConfig::builder()
-        .with_safe_defaults()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+impl HttpRequest {
+    fn header(self, key: &str, value: &str) -> Self {
+        match self {
+            Self::WithoutBody(req) => Self::WithoutBody(req.header(key, value)),
+            Self::WithBody(req) => Self::WithBody(req.header(key, value)),
+        }
+    }
 
-    tls_config
-        .dangerous()
-        .set_certificate_verifier(Arc::new(NoVerifier));
+    fn send(self, body: Option<serde_json::Value>) -> Result<Response<Body>, ureq::Error> {
+        match (self, body) {
+            (Self::WithoutBody(req), Some(json)) => req.force_send_body().send_json(json),
+            (Self::WithoutBody(req), None) => req.call(),
+            (Self::WithBody(req), Some(json)) => req.send_json(json),
+            (Self::WithBody(req), None) => req.send_empty(),
+        }
+    }
+}
 
-    ureq::AgentBuilder::new()
-        .tls_config(Arc::new(tls_config))
-        .build()
+fn should_disable_ssl_verify(is_ssl_disable: bool) -> bool {
+    matches!(
+        env::var("DISABLE_SSL_VERIFY")
+            .ok()
+            .and_then(|v| v.parse::<bool>().ok()),
+        Some(low_data) if low_data || is_ssl_disable
+    )
+}
+
+fn get_http_agent(is_ssl_disable: bool) -> Agent {
+    let mut config = Agent::config_builder().http_status_as_error(false);
+
+    if should_disable_ssl_verify(is_ssl_disable) {
+        config = config.tls_config(TlsConfig::builder().disable_verification(true).build());
+    }
+
+    config.build().new_agent()
 }
 
 fn get_http_request(
@@ -179,38 +188,15 @@ fn get_http_request(
     flow_name: &str,
     interval: Interval,
     is_ssl_disable: bool,
-) -> Result<Request, ErrorInfo> {
-    if let Ok(disable_ssl_verify) = env::var("DISABLE_SSL_VERIFY") {
-        match disable_ssl_verify.parse::<bool>() {
-            Ok(low_data) if low_data || is_ssl_disable => {
-                let agent = get_no_certificate_verifier_agent();
-
-                let request = match method {
-                    delete if delete == "delete" => agent.delete(url),
-                    put if put == "put" => agent.put(url),
-                    patch if patch == "patch" => agent.request("PATCH", url),
-                    post if post == "post" => agent.post(url),
-                    get if get == "get" => agent.get(url),
-                    _ => {
-                        return Err(gen_error_info(
-                            Position::new(interval, flow_name),
-                            ERROR_HTTP_UNKNOWN_METHOD.to_string(),
-                        ))
-                    }
-                };
-
-                return Ok(request);
-            }
-            _ => {}
-        }
-    }
+) -> Result<HttpRequest, ErrorInfo> {
+    let agent = get_http_agent(is_ssl_disable);
 
     let request = match method {
-        delete if delete == "delete" => ureq::delete(url),
-        put if put == "put" => ureq::put(url),
-        patch if patch == "patch" => ureq::request("PATCH", url),
-        post if post == "post" => ureq::post(url),
-        get if get == "get" => ureq::get(url),
+        "delete" => HttpRequest::WithoutBody(agent.delete(url)),
+        "put" => HttpRequest::WithBody(agent.put(url)),
+        "patch" => HttpRequest::WithBody(agent.patch(url)),
+        "post" => HttpRequest::WithBody(agent.post(url)),
+        "get" => HttpRequest::WithoutBody(agent.get(url)),
         _ => {
             return Err(gen_error_info(
                 Position::new(interval, flow_name),
@@ -253,7 +239,7 @@ pub fn http_request(
             }
         };
 
-        request = request.set(key, &value);
+        request = request.header(key, &value);
     }
 
     csml_logger(
@@ -275,16 +261,47 @@ pub fn http_request(
         LogLvl::Debug,
     );
 
-    let response = match object.get("body") {
-        Some(body) => request.send_json(body.primitive.to_json()),
-        None => request.call(),
-    };
-
-    match response {
+    let body = object.get("body").map(|b| b.primitive.to_json());
+    match request.send(body) {
         Ok(response) => {
             let response_info = get_request_info(&response, interval);
+            let status = response.status();
 
-            match response.into_string() {
+            if status.is_client_error() || status.is_server_error() {
+                // if this function is call by the APP system hide the apps_endpoint for de error message
+                let error_message = if is_app_call {
+                    format!("Apps service: status code {}", status.as_u16())
+                } else {
+                    format!("{}: status code {}", url, status.as_u16())
+                };
+
+                csml_logger(
+                    CsmlLog::new(
+                        None,
+                        Some(flow_name.to_string()),
+                        Some(interval.start_line),
+                        format!("Http call failed: {:?}", error_message),
+                    ),
+                    LogLvl::Error,
+                );
+
+                let mut error =
+                    set_http_error_info(&response_info, error_message, flow_name, interval);
+
+                let body = response
+                    .into_body()
+                    .read_to_string()
+                    .unwrap_or_else(|_| {
+                        "Invalid Response format, please send a json or a valid UTF-8 sequence"
+                            .to_owned()
+                    });
+
+                error.add_info("body", PrimitiveString::get_literal(&body, interval));
+
+                return Err(error);
+            }
+
+            match response.into_body().read_to_string() {
                 Ok(string_value) => {
                     match serde_json::from_str::<serde_json::Value>(&string_value) {
                         Ok(json_value) => Ok((json_value, response_info)),
@@ -317,15 +334,10 @@ pub fn http_request(
         }
         Err(err) => {
             // if this function is call by the APP system hide the apps_endpoint for de error message
-            let error_message = match is_app_call {
-                true => {
-                    if let ureq::Error::Status(code, _) = err {
-                        format!("Apps service: status code {}", code)
-                    } else {
-                        format!("Apps service: error")
-                    }
-                }
-                false => err.to_string(),
+            let error_message = if is_app_call {
+                "Apps service: error".to_string()
+            } else {
+                err.to_string()
             };
 
             csml_logger(
@@ -338,29 +350,10 @@ pub fn http_request(
                 LogLvl::Error,
             );
 
-            if let ureq::Error::Status(_, response) = err {
-                let response_info = get_request_info(&response, interval);
-
-                let mut error =
-                    set_http_error_info(&response_info, error_message, flow_name, interval);
-
-                let body = match response.into_string() {
-                    Ok(body) => body,
-                    Err(_) => {
-                        "Invalid Response format, please send a json or a valid UTF-8 sequence"
-                            .to_owned()
-                    }
-                };
-
-                error.add_info("body", PrimitiveString::get_literal(&body, interval));
-
-                Err(error)
-            } else {
-                Err(gen_error_info(
-                    Position::new(interval, flow_name),
-                    error_message,
-                ))
-            }
+            Err(gen_error_info(
+                Position::new(interval, flow_name),
+                error_message,
+            ))
         }
     }
 }
@@ -410,5 +403,57 @@ pub fn http(args: ArgsType, flow_name: &str, interval: Interval) -> Result<Liter
             Position::new(interval, flow_name),
             ERROR_HTTP.to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::primitive::PrimitiveBoolean;
+
+    #[test]
+    fn get_request_info_extracts_status_and_headers() {
+        let interval = Interval::default();
+        let body = Body::builder().data("ok");
+        let response = Response::builder()
+            .status(201)
+            .header("Content-Type", "application/json")
+            .header("X-Custom", "first")
+            .header("X-Custom", "second")
+            .body(body)
+            .unwrap();
+
+        let info = get_request_info(&response, interval);
+        assert_eq!(info.get("status").unwrap().primitive.to_json(), serde_json::json!(201));
+        assert_eq!(
+            info.get("headers").unwrap().primitive.to_json(),
+            serde_json::json!({
+                "content-type": "application/json",
+                "x-custom": "first"
+            })
+        );
+    }
+
+    #[test]
+    fn get_http_request_supports_methods_and_ssl_disable() {
+        let interval = Interval::default();
+
+        for method in ["get", "post", "put", "patch", "delete"] {
+            let req = get_http_request(method, "https://example.com", "flow", interval, false);
+            assert!(req.is_ok(), "method {} should succeed", method);
+        }
+
+        let unknown = get_http_request("trace", "https://example.com", "flow", interval, false);
+        assert!(unknown.is_err());
+
+        let _agent_default = get_http_agent(false);
+        let _agent_no_verify = get_http_agent(true);
+
+        let mut ssl_obj = HashMap::new();
+        ssl_obj.insert(
+            "disable_ssl_verify".to_owned(),
+            PrimitiveBoolean::get_literal(true, interval),
+        );
+        assert!(get_ssl_state(&ssl_obj));
     }
 }
